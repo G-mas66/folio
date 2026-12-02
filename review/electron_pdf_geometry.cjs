@@ -6,6 +6,7 @@ const { spawnSync } = require('node:child_process');
 const { _electron } = require('playwright');
 
 const root = path.resolve(__dirname, '..');
+const gesturesOnly = process.argv.includes('--gestures-only');
 const output = path.join(root, '.review', `reader-geometry-${Date.now()}`);
 const temp = path.join(output, 'temp');
 const profile = path.join(output, 'profile');
@@ -361,7 +362,7 @@ const until = async (check, message) => {
       const metrics = await checkStageAlignment(1);
       modeResults[kind] = metrics;
       evidence.modes[kind] = metrics;
-      await main.screenshot({ path: path.join(output, `${kind}-page-1.png`) });
+      if (!gesturesOnly) await main.screenshot({ path: path.join(output, `${kind}-page-1.png`) });
       if (kind === 'original') {
         const ordered = metrics.order;
         const left7 = ordered.findIndex(text => text.includes('左栏第7行'));
@@ -379,6 +380,25 @@ const until = async (check, message) => {
 
     await reader.getByRole('button', { name: modeLabels.original, exact: true }).click();
     await waitMode('original');
+    const scroll = reader.getByTestId('pdf-scroll');
+    const blankDrag = await scroll.evaluate(element => {
+      const layer = element.querySelector('.pdf-page-frame[data-page-number="1"] .textLayer');
+      const row = [...layer.querySelectorAll('span[role="presentation"]')].find(span => span.textContent.includes('左栏第7行'));
+      const { left, top, height } = row.getBoundingClientRect();
+      const y = top + height / 2;
+      const start = { x: (layer.getBoundingClientRect().left + left) / 2, y };
+      if (document.elementFromPoint(start.x, start.y) !== layer) throw new Error('Expected a blank PDF page margin');
+      return { start, end: { x: left + 20, y: y - 90 }, top: element.scrollTop };
+    });
+    await main.mouse.move(blankDrag.start.x, blankDrag.start.y);
+    await main.mouse.down();
+    await main.mouse.move(blankDrag.end.x, blankDrag.end.y, { steps: 12 });
+    await main.mouse.up();
+    assert.ok(await scroll.evaluate(element => element.scrollTop) > blankDrag.top + 60, 'Dragging from paper whitespace must pan the PDF');
+    assert.equal(await reader.evaluate(() => window.getSelection()?.toString().trim()), '', 'A blank-origin drag must not select PDF text');
+    await scroll.evaluate((element, top) => { element.scrollTop = top; }, blankDrag.top);
+    await main.waitForFunction(() => document.querySelector('.pdf-scroll')?.dataset.pdfKind === 'original' && document.querySelector('.pdf-page-frame[data-page-number="1"]')?.dataset.rendered === 'true');
+    const scrollBeforeTextDrag = await scroll.evaluate(element => element.scrollTop);
     const drag = await reader.evaluate(() => {
       const frame = document.querySelector('.pdf-page-frame[data-page-number="1"][data-rendered="true"]');
       const spans = [...frame.querySelectorAll('.textLayer span')];
@@ -394,6 +414,7 @@ const until = async (check, message) => {
     await main.mouse.down();
     await main.mouse.move(drag.end.x, drag.end.y, { steps: 16 });
     await main.mouse.up();
+    assert.equal(await scroll.evaluate(element => element.scrollTop), scrollBeforeTextDrag, 'Dragging from text across whitespace must not pan the PDF');
     const native = await reader.evaluate(() => {
       const selection = window.getSelection();
       if (!selection?.rangeCount || selection.isCollapsed) return null;
@@ -410,6 +431,22 @@ const until = async (check, message) => {
     assert.ok(native.rects.length >= 2, 'The cross-paragraph native drag must preserve both visual lines');
     assert.ok(native.rects.every(rect => rect.x + rect.width < 0.5), `Stored selection geometry must stay in the left column: ${JSON.stringify(native.rects)}`);
     evidence.nativeDrag = { ...native, drag };
+    if (gesturesOnly) {
+      const saved = await saveHighlight('original', 1, native.text.trim(), drag.end);
+      await main.mouse.move(drag.start.x, drag.start.y);
+      await main.mouse.down();
+      await main.mouse.move(drag.end.x, drag.end.y, { steps: 16 });
+      await main.mouse.up();
+      assert.equal(await main.evaluate(() => window.getSelection()?.toString().trim()), native.text.trim(), 'Text must remain selectable after saving a highlight');
+      await main.mouse.click(blankDrag.start.x, blankDrag.start.y);
+      assert.equal(await main.evaluate(() => window.getSelection()?.toString().trim()), '', 'One blank click must clear the native PDF selection');
+      assert.equal(await scroll.evaluate(element => element.scrollTop), scrollBeforeTextDrag, 'One blank click must not pan the PDF');
+      await reader.getByTestId(`annotation-rect-${saved.id}-0`).waitFor({ state: 'attached' });
+      assert.ok((await marks()).some(mark => mark.id === saved.id), 'Clearing the selection must leave saved highlights intact');
+      assert.equal(evidence.errors.length, 0, evidence.errors.join('\n'));
+      console.log('PASS: blank pan, cross-line selection, and single-click deselection without removing saved highlights');
+      return;
+    }
     await main.screenshot({ path: path.join(output, 'native-left-column-two-lines.png') });
     const dragEnd = { x: drag.end.x, y: drag.end.y };
     const nativeMark = await saveHighlight('original', 1, native.text.trim(), dragEnd);

@@ -335,6 +335,15 @@ export function Reader({ paperId, active, libraryNavigation, openRequest }: { pa
       scroll.removeEventListener('touchcancel', end);
     };
   }, [active, pdfScrollElement, pdfDocument, pdfScale]);
+  const clearPdfSelection = useCallback(() => {
+    aiAnnotationRequestRef.current += 1;
+    setAiAnnotationDraft(null);
+    setSelection(null);
+    setSelectionContextMenu(null);
+    setHighlightPaletteOpen(false);
+    window.getSelection()?.removeAllRanges();
+  }, []);
+
   useEffect(() => {
     const scroll = pdfScrollElement;
     if (!scroll) return;
@@ -351,11 +360,17 @@ export function Reader({ paperId, active, libraryNavigation, openRequest }: { pa
       if (scroll.scrollLeft !== pendingLeft) scroll.scrollLeft = pendingLeft;
       if (scroll.scrollTop !== pendingTop) scroll.scrollTop = pendingTop;
     };
+    const panThreshold = 4;
+    const isBlankTarget = (target: EventTarget | null) => {
+      if (!(target instanceof Element) || !scroll.contains(target)) return false;
+      if (target.closest('a, button, input, textarea, select, [role="button"], [contenteditable="true"]')) return false;
+      // PDF.js 的文字层覆盖整页；只排除实际文字片段，页边和行间仍可拖动。
+      return !target.closest('.textLayer span[role="presentation"]')?.textContent?.trim();
+    };
     const down = (event: PointerEvent) => {
       if (event.pointerType === 'touch' || event.button !== 0) return;
       if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      const target = event.target instanceof Element ? event.target : null;
-      if (target?.closest('a, button, input, textarea, select, [role="button"], [contenteditable="true"]')) return;
+      if (!isBlankTarget(event.target)) return;
       drag = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, left: scroll.scrollLeft, top: scroll.scrollTop, started: false };
     };
     const move = (event: PointerEvent) => {
@@ -363,7 +378,7 @@ export function Reader({ paperId, active, libraryNavigation, openRequest }: { pa
       const deltaX = event.clientX - drag.startX;
       const deltaY = event.clientY - drag.startY;
       if (!drag.started) {
-        if (Math.abs(deltaX) + Math.abs(deltaY) < 4) return;
+        if (Math.abs(deltaX) + Math.abs(deltaY) < panThreshold) return;
         drag.started = true;
         scroll.setPointerCapture(event.pointerId);
         // 只在滚动容器自己身上写内联光标：挂 data 属性会让 [data-panning] 后代选择器
@@ -390,7 +405,12 @@ export function Reader({ paperId, active, libraryNavigation, openRequest }: { pa
         if (scroll.scrollTop !== pendingTop) scroll.scrollTop = pendingTop;
       }
       const started = drag.started;
+      const blankClick = !started && event.type === 'pointerup' && event.button === 0
+        && Math.abs(event.clientX - drag.startX) + Math.abs(event.clientY - drag.startY) < panThreshold
+        && isBlankTarget(event.target);
       drag = null;
+      // 空白处禁用了原生 selectstart；短按时主动清除选区，拖动和文字选取保持原样。
+      if (blankClick && activeRef.current) clearPdfSelection();
       scroll.style.cursor = '';
       if (scroll.hasPointerCapture(event.pointerId)) scroll.releasePointerCapture(event.pointerId);
       if (started) {
@@ -404,21 +424,28 @@ export function Reader({ paperId, active, libraryNavigation, openRequest }: { pa
       event.preventDefault();
       event.stopPropagation();
     };
+    const selectStart = (event: Event) => {
+      // Chromium can start a text selection from nearby whitespace before pan capture.
+      if (drag) event.preventDefault();
+    };
+    scroll.addEventListener('selectstart', selectStart);
     scroll.addEventListener('pointerdown', down);
     scroll.addEventListener('pointermove', move);
-    scroll.addEventListener('pointerup', finish);
-    scroll.addEventListener('pointercancel', finish);
+    // A pointer released outside the reader before capture must also clear the pending pan.
+    window.addEventListener('pointerup', finish, true);
+    window.addEventListener('pointercancel', finish, true);
     scroll.addEventListener('click', click, true);
     return () => {
       if (frameRequest) window.cancelAnimationFrame(frameRequest);
       scroll.style.cursor = '';
+      scroll.removeEventListener('selectstart', selectStart);
       scroll.removeEventListener('pointerdown', down);
       scroll.removeEventListener('pointermove', move);
-      scroll.removeEventListener('pointerup', finish);
-      scroll.removeEventListener('pointercancel', finish);
+      window.removeEventListener('pointerup', finish, true);
+      window.removeEventListener('pointercancel', finish, true);
       scroll.removeEventListener('click', click, true);
     };
-  }, [pdfScrollElement]);
+  }, [pdfScrollElement, clearPdfSelection]);
   useEffect(() => {
     setManualAnnotationLinkId(null);
     setManualAnnotationLinkSelection(null);
@@ -1421,15 +1448,6 @@ export function Reader({ paperId, active, libraryNavigation, openRequest }: { pa
     setRightPanel('notes');
     setAnnotationFailure('');
     return created;
-  }
-
-  function clearPdfSelection() {
-    aiAnnotationRequestRef.current += 1;
-    setAiAnnotationDraft(null);
-    setSelection(null);
-    setSelectionContextMenu(null);
-    setHighlightPaletteOpen(false);
-    window.getSelection()?.removeAllRanges();
   }
 
   function capturePdfSelection(value: PdfSelection | null, notice?: string, contextMenuPoint?: { left: number; top: number }) {
